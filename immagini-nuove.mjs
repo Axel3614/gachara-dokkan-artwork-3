@@ -20,10 +20,11 @@ const ASSET = "https://api.dokkandb.com/assets";
 const AGENTE = "Gachara-updater (+https://axel3614.github.io/gachara/)";
 const PAUSA_MS = 4000;
 const MASSIMO = 60;
-// Quelli che DokkanDB non ha ancora (un evento appena annunciato, una carta senza animazione): si riprovano una volta
-// al giorno per una settimana, poi basta. [primo tentativo, ultimo tentativo]; un primo a 0 vuol dire "mai più".
+// Quelli che DokkanDB non ha ancora (un evento appena annunciato, una carta senza animazione): si riprovano ogni ora
+// il primo giorno (0,9: un giro partito qualche secondo prima non deve saltare il turno), poi una volta al giorno per una settimana, poi basta. [primo tentativo, ultimo tentativo]; un primo a 0 vuol dire "mai più".
 const FILE_MANCANTI = ".immagini-mancanti.json";
-const GIORNO = 24 * 3600 * 1000;
+const ORA = 3600 * 1000;
+const GIORNO = 24 * ORA;
 const prova = process.argv.includes("--prova");
 const argomento = (nome) => (process.argv.includes(nome) ? process.argv[process.argv.indexOf(nome) + 1] : undefined);
 const REPO = argomento("--repo") ?? process.env.GITHUB_REPOSITORY?.split("/")[1] ?? "gachara-dokkan";
@@ -73,14 +74,28 @@ const chiedi = async (indirizzo) => {
   const r = await fetch(indirizzo, { headers: { "User-Agent": AGENTE } });
   return { r, corpo: Buffer.from(await r.arrayBuffer()) };
 };
+// Un intoppo di rete (503, connessione caduta, una pagina d'errore al posto dei dati) non fa fallire il giro: si riprova
+// dopo 5, 20 e 60 secondi. Quattro giri falliti così fra il 24 e il 25 dicembre 2026.
+export const leggi = async (indirizzo, apri, pause = [5, 20, 60]) => {
+  for (let i = 0; ; i++) {
+    try {
+      const { r, corpo } = await chiedi(indirizzo);
+      if (!r.ok) throw new Error(`${r.status} ${indirizzo}`);
+      return apri(corpo);
+    } catch (e) {
+      if (i >= pause.length) throw e;
+      console.log(`  ${e.message}: riprovo fra ${pause[i]} secondi`);
+      await new Promise((ok) => setTimeout(ok, pause[i] * 1000));
+    }
+  }
+};
+const json = (corpo) => JSON.parse(corpo.toString("utf8"));
 
 // 1. Cosa serve a questo repository.
-const manifesto = JSON.parse((await chiedi(`${PACCHETTO}/manifesto.json`)).corpo.toString("utf8"));
+const manifesto = await leggi(`${PACCHETTO}/manifesto.json`, json);
 const servono = new Set();
 for (const [nome, { asset }] of Object.entries(manifesto.giochi?.dokkan?.file ?? {})) {
-  const { r, corpo } = await chiedi(`${PACCHETTO}/${asset}`);
-  if (!r.ok) throw new Error(`${r.status} ${asset}`);
-  const testo = gunzipSync(corpo).toString("utf8");
+  const testo = await leggi(`${PACCHETTO}/${asset}`, (corpo) => gunzipSync(corpo).toString("utf8"));
   for (const p of percorsiCitati(testo)) servono.add(p);
   if (nome === "personaggi.json") for (const carta of JSON.parse(testo).personaggi) for (const p of fileDellaCarta(carta)) servono.add(p);
 }
@@ -92,7 +107,7 @@ const mancanti = existsSync(FILE_MANCANTI) ? JSON.parse(readFileSync(FILE_MANCAN
 const adesso = Date.now();
 const daRiprovare = (p) => {
   const [primo, ultimo] = mancanti[p] ?? [];
-  return primo === undefined || (primo > 0 && adesso - primo < 7 * GIORNO && adesso - ultimo >= GIORNO);
+  return primo === undefined || (primo > 0 && adesso - primo < 7 * GIORNO && adesso - ultimo >= (adesso - primo < GIORNO ? 0.9 * ORA : GIORNO));
 };
 const coda = miei.filter((p) => !presenti.has(p) && daRiprovare(p)).sort();
 console.log(`${REPO}: ${miei.length} file citati dai dati, ${coda.length} da chiedere (al massimo ${MASSIMO} in questo giro)`);
@@ -101,8 +116,11 @@ if (prova) {
   process.exit(0);
 }
 
+// Niente da chiedere: nessuna richiesta a DokkanDB (gachara-dokkan guarda ogni 10 minuti).
+if (!coda.length) process.exit(0);
+
 // 3. Le richieste.
-const versioni = JSON.parse((await chiedi(`${API}/cache-versions`)).corpo.toString("utf8"));
+const versioni = await leggi(`${API}/cache-versions`, json);
 const v = `${versioni.site}.${versioni.database}`;
 let richieste = 0;
 let scaricati = 0;
@@ -112,7 +130,8 @@ const pezzi = new Set();
 while (coda.length && (richieste < MASSIMO || pezzi.has(coda[0]))) {
   const p = coda.shift();
   if (richieste++) await new Promise((r) => setTimeout(r, PAUSA_MS));
-  const { r, corpo } = await chiedi(indirizzoDokkanDB(p, v));
+  // Una connessione caduta vale come "non c'è ancora": non si perde quello già scaricato in questo giro.
+  const { r, corpo } = await chiedi(indirizzoDokkanDB(p, v)).catch((e) => ({ r: { ok: false, status: e.message }, corpo: Buffer.alloc(0) }));
   if (r.status === 429) {
     console.log("429: DokkanDB chiede di rallentare, mi fermo");
     break;
